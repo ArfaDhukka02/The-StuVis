@@ -1,38 +1,44 @@
+# Local development stack: NGINX -> Flask API -> MySQL, all in containers.
+# Copy .env.example to .env and set real passwords before running:
+#   cp .env.example .env && docker compose up --build
 services:
   frontend:
     build: ./frontend
     ports:
       - "8080:80"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    restart: unless-stopped
 
   api:
     build: ./api
-    ports:
-      - "5000:5000"
+    # No host port: the API is reached only through NGINX at /api/*
     environment:
       DB_HOST: db
-      DB_USER: appuser
-      DB_PASS: apppass
-      DB_NAME: appdb
+      DB_USER: ${DB_USER:-appuser}
+      DB_PASS: ${DB_PASS:?Set DB_PASS in .env}
+      DB_NAME: ${DB_NAME:-appdb}
     depends_on:
       db:
         condition: service_healthy
-    restart: on-failure
+    restart: unless-stopped
 
   db:
     image: mysql:8.0
-    restart: always
+    restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: rootpass
-      MYSQL_DATABASE: appdb
-      MYSQL_USER: appuser
-      MYSQL_PASSWORD: apppass
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in .env}
+      MYSQL_DATABASE: ${DB_NAME:-appdb}
+      MYSQL_USER: ${DB_USER:-appuser}
+      MYSQL_PASSWORD: ${DB_PASS:?Set DB_PASS in .env}
     volumes:
       - db_data:/var/lib/mysql
+      # Runs once, only when the db_data volume is empty
       - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "appuser", "-papppass"]
+      # $$ passes the variable through to the container's shell
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u $$MYSQL_USER -p$$MYSQL_PASSWORD"]
       interval: 5s
       timeout: 5s
       retries: 20

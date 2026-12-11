@@ -1,0 +1,75 @@
+#!/bin/bash
+# EC2 boot script, rendered by Terraform's templatefile().
+# Terraform fills in the placeholders written with a dollar sign and braces;
+# plain $VARS are ordinary shell variables.
+# Output goes to /var/log/cloud-init-output.log. No `set -x`, so the DB
+# password never appears in the log.
+set -euo pipefail
+
+log() { echo "[stuvis-bootstrap] $*"; }
+
+export DEBIAN_FRONTEND=noninteractive
+
+log "Installing Docker from Docker's official apt repository"
+apt-get update -y
+apt-get install -y ca-certificates curl git
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
+  > /etc/apt/sources.list.d/docker.list
+apt-get update -y
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker
+usermod -aG docker ubuntu
+
+log "Installing the AWS CLI"
+snap install aws-cli --classic
+
+log "Reading DB credentials from Secrets Manager"
+# Retry: a new IAM role can take a short while to become usable
+SECRET_JSON=""
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if SECRET_JSON=$(/snap/bin/aws secretsmanager get-secret-value \
+      --region "${aws_region}" --secret-id "${secret_arn}" \
+      --query SecretString --output text); then
+    break
+  fi
+  log "Secret not readable yet (attempt $attempt/10); retrying in 10s"
+  sleep 10
+done
+if [ -z "$SECRET_JSON" ]; then
+  log "Could not read the DB secret"
+  exit 1
+fi
+DB_USER=$(printf '%s' "$SECRET_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["username"])')
+DB_PASS=$(printf '%s' "$SECRET_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
+unset SECRET_JSON
+
+log "Cloning ${repo_url} (${repo_branch})"
+rm -rf /opt/stuvis
+git clone --depth 1 --branch "${repo_branch}" "${repo_url}" /opt/stuvis
+cd /opt/stuvis
+
+# MYSQL_PWD keeps the password out of the process list
+export MYSQL_PWD="$DB_PASS"
+mysql_cli() {
+  docker run --rm -i -e MYSQL_PWD mysql:8.0 mysql -h "${db_host}" -u "$DB_USER" "$@"
+}
+
+log "Seeding RDS if the students table does not exist yet"
+TABLES=$(mysql_cli -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='${db_name}' AND table_name='students'")
+if [ "$TABLES" = "0" ]; then
+  mysql_cli < database/init.sql
+  log "Seed data loaded"
+else
+  log "students table already exists; skipping seed"
+fi
+unset MYSQL_PWD
+
+log "Starting the containers"
+# Values go in through the environment, so no password file is written to disk
+DB_HOST="${db_host}" DB_USER="$DB_USER" DB_PASS="$DB_PASS" DB_NAME="${db_name}" \
+  docker compose -f docker-compose.prod.yml up -d --build
+
+log "Done. Dashboard on port 8080."

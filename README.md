@@ -1,61 +1,98 @@
 # The Stu-Vis — Cloud-Deployed 3-Tier Student Analytics Platform
 
-A full-stack analytics dashboard deployed on AWS EC2, built with a 3-tier containerized architecture.
+A student analytics dashboard: NGINX serves the page and proxies `/api/*` to a
+Flask API, which reads from MySQL. Locally everything runs in Docker Compose. On
+AWS, Terraform builds the network, an EC2 app host and a private RDS database,
+and the host's boot script deploys the app automatically.
 
 ## Architecture
 
 ```
-Client Browser
-      │
-      ▼
-  NGINX (Port 8080)          ← Reverse proxy / static file server
-      │
-      ▼
-  Flask API (Port 5000)      ← RESTful analytics backend
-      │
-      ▼
-  MySQL 8.0                  ← Relational database (500+ student records)
+Browser ──:8080──▶ NGINX (static files + reverse proxy)
+                     │  /api/*
+                     ▼
+                   Flask API on gunicorn (:5000)
+                     │  pooled connections
+                     ▼
+                   MySQL 8.0  (local: container · AWS: RDS in private subnets)
 ```
 
-All three services are containerized with Docker and orchestrated via Docker Compose.
+**On AWS (Terraform):**
+
+- VPC `10.0.0.0/16` with one public subnet (`10.0.1.0/24`) for EC2 and two private
+  subnets (`10.0.2.0/24`, `10.0.3.0/24`) for the RDS subnet group. RDS requires a
+  subnet group spanning two Availability Zones; the database itself is single-AZ.
+- EC2 security group: port 8080 for the dashboard. SSH (22) is closed by default
+  and opens only to one IP you choose; otherwise connect with SSM Session Manager.
+- RDS security group: 3306 only from the EC2 security group. Not publicly accessible.
+- RDS generates its master password and keeps it in AWS Secrets Manager. The EC2
+  instance role may read only that secret. No password is in code, variables or state.
+- The EC2 boot script installs Docker, reads the secret, seeds RDS once, clones
+  this repo and starts `docker-compose.prod.yml`.
 
 ## Features
 
-- **6 data visualizations** rendered with Chart.js:
-  1. Average GPA by Major (bar chart)
-  2. Students per Major (doughnut chart)
-  3. GPA Distribution Histogram
-  4. Top 10 Students Leaderboard (horizontal bar)
-  5. Enrollment by Major (horizontal bar)
-  6. Search & Filter Student Cards (live filtering)
-- **5 REST API endpoints** serving analytics data from MySQL
-- **500+ student records** seeded across 8 academic majors
-- NGINX configured as a reverse proxy routing `/api/*` routes to the Flask backend
+- 6 visualizations with Chart.js: average GPA by major, students per major,
+  GPA distribution, top-10 leaderboard, enrolment by major, live search and filter
+- 541 seeded student records across 7 majors
+- REST API with liveness (`/health`) and readiness (`/ready`) endpoints
 
-## API Endpoints
+## API endpoints
 
 | Endpoint | Description |
 |---|---|
-| `GET /students` | All students (supports `?major=` filter) |
-| `GET /students/top` | Top N students by GPA (supports `?limit=`) |
+| `GET /health` | Liveness: the process is up (no DB call) |
+| `GET /ready` | Readiness: the API can reach MySQL |
+| `GET /students` | All students (supports `?major=`) |
+| `GET /students/top` | Top N by GPA (`?limit=`, clamped to 1–100) |
 | `GET /analytics/gpa-by-major` | Average GPA per major |
-| `GET /analytics/gpa-distribution` | GPA bucket distribution |
-| `GET /analytics/summary` | Total students, avg/min/max GPA |
-| `GET /analytics/students-per-major` | Enrollment count per major |
+| `GET /analytics/gpa-distribution` | GPA bucket counts |
+| `GET /analytics/summary` | Totals and min/avg/max GPA |
+| `GET /analytics/students-per-major` | Enrolment per major |
 
-## Run Locally
+Through NGINX these are served under `/api/...` (for example `/api/summary`).
+
+## Run locally
 
 ```bash
+cp .env.example .env        # then edit the passwords
 docker compose up --build
+python3 scripts/smoke_test.py   # checks the page and every API route
 ```
 
-Then open: http://localhost:8080
+Open http://localhost:8080
 
-## Tech Stack
+## Deploy to AWS
 
-- **Cloud:** AWS EC2
+```bash
+cd terraform
+cp terraform.tfvars.example terraform.tfvars   # optional: set allowed_ssh_cidr
+terraform init
+terraform plan
+terraform apply
+# wait 5–10 minutes for the boot script, then:
+python3 ../scripts/smoke_test.py "$(terraform output -raw app_url)"
+```
+
+Debug the boot script on the instance (`terraform output ssm_connect_command`):
+`sudo tail -f /var/log/cloud-init-output.log`
+
+Remove everything with `terraform destroy`.
+
+## CI (GitHub Actions)
+
+Every push and pull request to `main` runs:
+
+1. `terraform fmt -check` and `terraform validate`
+2. API unit tests (`pytest`, database mocked)
+3. A full `docker compose` build, then `scripts/smoke_test.py` against the running stack
+
+## Tech stack
+
+- **Cloud:** AWS EC2, RDS (MySQL 8.0), Secrets Manager, IAM, SSM
+- **Infrastructure as code:** Terraform
 - **Containers:** Docker, Docker Compose
-- **Backend:** Python, Flask, mysql-connector-python
+- **Backend:** Python, Flask, gunicorn, mysql-connector-python (connection pool)
 - **Frontend:** HTML, CSS, JavaScript, Chart.js
-- **Proxy:** NGINX (reverse proxy + static file serving)
-- **Database:** MySQL 8.0
+- **Proxy:** NGINX
+- **CI:** GitHub Actions

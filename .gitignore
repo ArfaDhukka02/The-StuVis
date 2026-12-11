@@ -1,23 +1,34 @@
+# SSH keys
 *.pem
 *.ppk
+
+# Secrets
+.env
 
 # Docker volume data / local overrides
 db_data/
 docker-compose.override.yml
 
-# Python cache
+# Python
 __pycache__/
 *.pyc
+.pytest_cache/
+.venv/
 
-# Editor / OS junk
+# Editor / OS
 .vscode/
 .idea/
 *.swp
 .DS_Store
 
-# Secrets
-.env
-
 # Logs
 *.log
-EOF
+
+# Terraform: state can hold secrets; commit .terraform.lock.hcl so everyone
+# gets the same provider versions.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!terraform.tfvars.example
+crash.log

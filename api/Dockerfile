@@ -1,20 +1,27 @@
-#installing base image
-FROM python:3.9-slim
-#creating a working directory all commands run here
+# Small official Python base image (3.9 is past end of life)
+FROM python:3.12-slim
+
+# Don't write .pyc files; flush logs straight to `docker logs`
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
 WORKDIR /app
 
-#copy all the list of dependencies that are required 
+# Install dependencies first so this layer is cached until requirements.txt changes
 COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
-#install all the dependencies
-RUN pip install -r requirements.txt
-
-#copy all the code to images
 COPY app.py .
 
-#documents that the port listens at 5000
+# Run as an unprivileged user instead of root
+RUN useradd --create-home --uid 10001 appuser
+USER appuser
+
 EXPOSE 5000
 
-#and finally run the app when container starts
+# Container-level health check (python is already in the image; curl is not)
+HEALTHCHECK --interval=10s --timeout=10s --start-period=30s --retries=5 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=2)"
 
-CMD ["python", "app.py"]
+# Production WSGI server instead of Flask's development server
+CMD ["gunicorn", "--workers", "2", "--bind", "0.0.0.0:5000", "--access-logfile", "-", "app:app"]

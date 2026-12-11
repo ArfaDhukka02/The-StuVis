@@ -1,0 +1,9 @@
+# Copy to terraform.tfvars (gitignored) and adjust.
+aws_region = "us-east-1"
+
+# Open SSH only from your own IP (find it with: curl -s https://checkip.amazonaws.com).
+# Leave empty to keep port 22 closed and use the ssm_connect_command output instead.
+allowed_ssh_cidr = ""
+
+app_repo_url    = "https://github.com/ArfaDhukka02/The-StuVis.git"
+app_repo_branch = "main"

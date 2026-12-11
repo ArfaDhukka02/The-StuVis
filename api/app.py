@@ -1,81 +1,133 @@
-import time
+"""The Stu-Vis analytics API.
+
+Serves read-only analytics over the `students` table in MySQL.
+Run locally with `python app.py`; in the container it runs under gunicorn.
+"""
+import logging
 import os
-import mysql.connector
-from mysql.connector import Error
+import random
+import time
+
 from flask import Flask, jsonify, request
+from mysql.connector import Error, pooling
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("stuvis-api")
 
 app = Flask(__name__)
 
-def get_conn():
-    """Retry connecting to MySQL up to 30 times with 2s delay."""
-    for attempt in range(30):
-        try:
-            conn = mysql.connector.connect(
-                host=os.environ["DB_HOST"],
-                user=os.environ["DB_USER"],
-                password=os.environ["DB_PASS"],
-                database=os.environ["DB_NAME"],
-                connection_timeout=5,
-            )
-            if conn.is_connected():
-                return conn
-        except Error as e:
-            print(f"[DB] Attempt {attempt+1}/30 failed: {e} — retrying in 2s")
-            time.sleep(2)
-    raise RuntimeError("Could not connect to MySQL after 30 attempts")
+DB_CONFIG = {
+    "host": os.environ.get("DB_HOST", "localhost"),
+    "port": int(os.environ.get("DB_PORT", "3306")),
+    "user": os.environ.get("DB_USER", "appuser"),
+    "password": os.environ.get("DB_PASS", ""),
+    "database": os.environ.get("DB_NAME", "appdb"),
+    "connection_timeout": 5,
+}
+POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "5"))
+MAX_LIMIT = 100
 
-# Warm up DB connection on startup
-print("[startup] Waiting for MySQL to be ready...")
-_warmup = get_conn()
-_warmup.close()
-print("[startup] MySQL is ready!")
+_pool = None
+
+
+def get_pool(attempts=6, base_delay=0.5):
+    """Create the connection pool on first use, retrying with exponential backoff.
+
+    The pool is created lazily (not at import time) so the app starts even if
+    MySQL is still booting, and each gunicorn worker builds its own pool.
+    """
+    global _pool
+    if _pool is not None:
+        return _pool
+    for attempt in range(1, attempts + 1):
+        try:
+            _pool = pooling.MySQLConnectionPool(
+                pool_name="stuvis", pool_size=POOL_SIZE, **DB_CONFIG
+            )
+            log.info("DB pool ready (%s connections to %s)", POOL_SIZE, DB_CONFIG["host"])
+            return _pool
+        except Error as e:
+            if attempt == attempts:
+                raise
+            delay = base_delay * 2 ** (attempt - 1) + random.uniform(0, 0.2)
+            log.warning("DB not ready (attempt %s/%s): %s; retrying in %.1fs",
+                        attempt, attempts, e, delay)
+            time.sleep(delay)
+
+
+def query(sql, params=(), one=False):
+    """Run a read-only query using a pooled connection and return dict rows."""
+    conn = get_pool().get_connection()
+    try:
+        cur = conn.cursor(dictionary=True)
+        try:
+            cur.execute(sql, params)
+            return cur.fetchone() if one else cur.fetchall()
+        finally:
+            cur.close()
+    finally:
+        conn.close()  # returns the connection to the pool
+
+
+def student_rows(rows):
+    return [{"id": r["id"], "name": r["name"], "major": r["major"], "gpa": float(r["gpa"])}
+            for r in rows]
+
+
+@app.errorhandler(Error)
+def db_error(e):
+    log.error("Database error: %s", e)
+    return jsonify({"error": "database unavailable"}), 503
+
 
 @app.get("/health")
 def health():
+    """Liveness: the process is up. Does not touch the database."""
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    """Readiness: the API can reach MySQL."""
+    query("SELECT 1 AS ok", one=True)
+    return {"status": "ready"}
+
 
 @app.get("/students")
 def students():
     major = request.args.get("major")
-    conn = get_conn()
-    cur = conn.cursor()
     if major:
-        cur.execute("SELECT id, name, major, gpa FROM students WHERE major = %s ORDER BY gpa DESC;", (major,))
+        rows = query("SELECT id, name, major, gpa FROM students WHERE major = %s "
+                     "ORDER BY gpa DESC", (major,))
     else:
-        cur.execute("SELECT id, name, major, gpa FROM students ORDER BY name;")
-    rows = [{"id": r[0], "name": r[1], "major": r[2], "gpa": float(r[3])} for r in cur.fetchall()]
-    cur.close(); conn.close()
-    return jsonify(rows)
+        rows = query("SELECT id, name, major, gpa FROM students ORDER BY name")
+    return jsonify(student_rows(rows))
+
 
 @app.get("/students/top")
 def top_students():
     limit = request.args.get("limit", 10, type=int)
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT id, name, major, gpa FROM students ORDER BY gpa DESC LIMIT %s;", (limit,))
-    rows = [{"id": r[0], "name": r[1], "major": r[2], "gpa": float(r[3])} for r in cur.fetchall()]
-    cur.close(); conn.close()
-    return jsonify(rows)
+    limit = max(1, min(limit, MAX_LIMIT))
+    rows = query("SELECT id, name, major, gpa FROM students ORDER BY gpa DESC LIMIT %s",
+                 (limit,))
+    return jsonify(student_rows(rows))
+
 
 @app.get("/analytics/gpa-by-major")
 def gpa_by_major():
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT major, ROUND(AVG(gpa), 3) as avg_gpa, COUNT(*) as student_count
+    rows = query("""
+        SELECT major, ROUND(AVG(gpa), 3) AS avg_gpa, COUNT(*) AS student_count
         FROM students
         GROUP BY major
-        ORDER BY avg_gpa DESC;
+        ORDER BY avg_gpa DESC
     """)
-    rows = [{"major": r[0], "avg_gpa": float(r[1]), "student_count": r[2]} for r in cur.fetchall()]
-    cur.close(); conn.close()
-    return jsonify(rows)
+    return jsonify([{"major": r["major"], "avg_gpa": float(r["avg_gpa"]),
+                     "student_count": r["student_count"]} for r in rows])
+
 
 @app.get("/analytics/gpa-distribution")
 def gpa_distribution():
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("""
+    rows = query("""
         SELECT
             CASE
                 WHEN gpa < 2.5  THEN 'Below 2.5'
@@ -88,43 +140,37 @@ def gpa_distribution():
             COUNT(*) AS cnt
         FROM students
         GROUP BY bucket
-        ORDER BY MIN(gpa);
+        ORDER BY MIN(gpa)
     """)
-    rows = [{"bucket": r[0], "count": r[1]} for r in cur.fetchall()]
-    cur.close(); conn.close()
-    return jsonify(rows)
+    return jsonify([{"bucket": r["bucket"], "count": r["cnt"]} for r in rows])
+
 
 @app.get("/analytics/summary")
 def summary():
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT
-            COUNT(*)              as total,
-            ROUND(AVG(gpa), 3)   as avg_gpa,
-            MAX(gpa)              as highest_gpa,
-            MIN(gpa)              as lowest_gpa,
-            COUNT(DISTINCT major) as major_count
-        FROM students;
-    """)
-    r = cur.fetchone()
-    cur.close(); conn.close()
+    r = query("""
+        SELECT COUNT(*) AS total, ROUND(AVG(gpa), 3) AS avg_gpa,
+               MAX(gpa) AS highest_gpa, MIN(gpa) AS lowest_gpa,
+               COUNT(DISTINCT major) AS major_count
+        FROM students
+    """, one=True)
+    if not r or r["total"] == 0:
+        return jsonify({"total_students": 0, "avg_gpa": None, "highest_gpa": None,
+                        "lowest_gpa": None, "major_count": 0})
     return jsonify({
-        "total_students": r[0],
-        "avg_gpa":        float(r[1]),
-        "highest_gpa":    float(r[2]),
-        "lowest_gpa":     float(r[3]),
-        "major_count":    r[4]
+        "total_students": r["total"],
+        "avg_gpa": float(r["avg_gpa"]),
+        "highest_gpa": float(r["highest_gpa"]),
+        "lowest_gpa": float(r["lowest_gpa"]),
+        "major_count": r["major_count"],
     })
+
 
 @app.get("/analytics/students-per-major")
 def students_per_major():
-    conn = get_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT major, COUNT(*) as count FROM students GROUP BY major ORDER BY count DESC;")
-    rows = [{"major": r[0], "count": r[1]} for r in cur.fetchall()]
-    cur.close(); conn.close()
+    rows = query("SELECT major, COUNT(*) AS count FROM students "
+                 "GROUP BY major ORDER BY count DESC")
     return jsonify(rows)
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)

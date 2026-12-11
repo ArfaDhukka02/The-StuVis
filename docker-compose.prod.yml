@@ -1,0 +1,22 @@
+# Production stack on EC2: the database is Amazon RDS, so there is no db container.
+# Terraform's user_data writes .env (DB_HOST = the RDS endpoint) and starts this file:
+#   docker compose -f docker-compose.prod.yml up -d --build
+services:
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    build: ./api
+    environment:
+      DB_HOST: ${DB_HOST:?Set DB_HOST (RDS endpoint) in .env}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_USER: ${DB_USER:?Set DB_USER in .env}
+      DB_PASS: ${DB_PASS:?Set DB_PASS in .env}
+      DB_NAME: ${DB_NAME:-appdb}
+    restart: unless-stopped
